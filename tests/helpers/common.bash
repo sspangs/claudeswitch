@@ -20,8 +20,14 @@ setup_sandbox() {
   export XDG_CONFIG_HOME="$HOME/.config"
   export FAKE_KEYCHAIN="$BATS_TEST_TMPDIR/keychain"
   mkdir -p "$FAKE_KEYCHAIN"
+  # Fake process table (tests/fakebin/ps) and /proc for the
+  # running-session guard: empty unless a test adds a fake claude.
+  export FAKE_PS_DIR="$BATS_TEST_TMPDIR/ps"
+  export CLAUDESWITCH_PROC_DIR="$BATS_TEST_TMPDIR/proc"
+  mkdir -p "$FAKE_PS_DIR" "$CLAUDESWITCH_PROC_DIR"
   unset CLAUDE_CONFIG_DIR CLAUDE_JSON CLAUDE_SECURESTORAGE_CONFIG_DIR
   unset CLAUDESWITCH_CLAUDE_BIN CLAUDESWITCH_LOCK_TIMEOUT CLAUDE_SWITCH_BYPASS
+  unset CLAUDE_SWITCH_FORCE
   case ":$PATH:" in
     *":$FAKEBIN:"*) ;;
     *) export PATH="$FAKEBIN:$PATH" ;;
@@ -133,4 +139,21 @@ sha256_8() {
   else
     printf '%s' "$1" | sha256sum | cut -c1-8
   fi
+}
+
+# Pretend a Claude Code process is running: $1 = pid, $2 = args,
+# remaining args = its environment (VAR=value), visible through both the
+# fake /proc (Linux) and `ps -E` (macOS).
+fake_claude_running() {
+  local pid="$1" args="$2"
+  shift 2
+  printf '%s %s\n' "$pid" "$args" >> "$FAKE_PS_DIR/table"
+  mkdir -p "$CLAUDESWITCH_PROC_DIR/$pid"
+  : > "$FAKE_PS_DIR/env.$pid"
+  : > "$CLAUDESWITCH_PROC_DIR/$pid/environ"
+  local kv
+  for kv in "$@"; do
+    printf '%s\n' "$kv" >> "$FAKE_PS_DIR/env.$pid"
+    printf '%s\0' "$kv" >> "$CLAUDESWITCH_PROC_DIR/$pid/environ"
+  done
 }

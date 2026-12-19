@@ -32,7 +32,7 @@ symlink `claudeswitch` (and `clsw`) anywhere on your `PATH`.
 ```
 save <name>               snapshot the current login
 add [--isolated] <name>   log in as a new account and save it
-use <name>                make <name> the active login
+use [--force] <name>      make <name> the active login
 isolate <name>            give <name> its own Claude config dir (see below)
 env [--shell <s>] <name>  print env exports for an isolated profile
 list / current / show     inspect profiles (tokens are never printed)
@@ -67,16 +67,27 @@ clsw link work            # link the cwd to 'work' and switch now
 clsw default personal     # fallback for all unmanaged dirs
 ```
 
-## Isolated profiles
+## Running two accounts at once
 
 A normal profile swaps credentials in and out of Claude Code's single
-global login. Running sessions keep their account in memory, so
-different tabs can already be on different accounts - but they all
-share one credential store: every background token refresh writes to
-the same slot, so concurrent sessions overwrite each other's rotated
-tokens, and claudeswitch has to patch up the drift on every switch.
+global login. Current Claude Code releases check that shared login every
+time they renew a token, and sign a session out if it now holds a
+different account. So switching a normal profile while `claude` is
+running on the global login logs that session out.
 
-An **isolated** profile removes the sharing. It owns its own Claude
+claudeswitch now refuses that switch. When `use`, `link`, or the wrapper
+would swap the global login under a running session, it stops, names
+the session's pid, and suggests isolating the profile. In an interactive
+terminal the wrapper offers to isolate it on the spot, then launches it
+alongside the running session. Sessions started with `CLAUDE_CONFIG_DIR`
+set (isolated ones) never block a switch. Override with `clsw use
+--force <name>` or `CLAUDE_SWITCH_FORCE=1`, but the running session will
+be signed out. `clsw doctor` warns when more than one profile shares the
+global login.
+
+## Isolated profiles
+
+An **isolated** profile avoids the shared login entirely. It owns its own Claude
 config dir under `~/.config/claudeswitch/homes/<name>`, and the wrapper
 launches `claude` with `CLAUDE_CONFIG_DIR` pointing there - each
 account refreshes into its own store, nothing fights, and switching
@@ -116,8 +127,13 @@ a lock, so parallel shells can't corrupt a profile. All state lives in
 
 ## Caveats
 
-- Restart `claude` after switching a non-isolated profile - running
-  sessions hold their tokens in memory.
+- Non-isolated profiles can't be used at the same time: switching one
+  signs out any `claude` running on the global login, so claudeswitch
+  refuses the switch until those sessions exit (see above). Isolate
+  every account you want to run concurrently.
+- Session detection uses `ps` (and `/proc` on Linux). On Windows, Git
+  Bash can't see native `claude.exe` processes, so the guard can't help
+  there.
 - Profile files and homes hold live OAuth tokens. Treat
   `~/.config/claudeswitch/` like `~/.ssh/`.
 - macOS: `security` briefly exposes the blob in `ps` output during

@@ -17,7 +17,7 @@
 set -euo pipefail
 
 PROG="$(basename "$0")"
-VERSION="0.3.0"
+VERSION="0.4.0"
 SERVICE_BASE="Claude Code-credentials"
 SERVICE="$SERVICE_BASE"
 PROFILE_ROOT="${XDG_CONFIG_HOME:-$HOME/.config}/claudeswitch"
@@ -749,6 +749,90 @@ abs_dir() {
 
 # --- internal: switch if needed -------------------------------------------
 
+# --- running-session guard -------------------------------------------------
+#
+# Current Claude Code builds check, whenever they renew a login, that the
+# global credential store still holds the account the session started
+# with. If a blob switch has put another account there, the running
+# session is signed out. So a blob switch is only safe when no `claude`
+# is running on the global store. Isolated sessions (CLAUDE_CONFIG_DIR
+# set) have their own store and are unaffected.
+
+# Print "pid<TAB>args" for every running Claude Code process: the native
+# binary (argv[0] basename "claude") or the npm build (node running
+# @anthropic-ai/claude-code). Our own process is excluded; a `claude` that
+# launched us (e.g. Claude running `clsw use`) still counts.
+claude_processes() {
+  ps -axo pid=,args= 2>/dev/null | awk -v self="$$" '
+    {
+      pid = $1
+      if (pid == self) next
+      args = $0
+      sub(/^[ \t]*[0-9]+[ \t]+/, "", args)
+      exe = $2
+      n = split(exe, parts, "/")
+      base = parts[n]
+      if (base == "claude" || base == "claude.exe" \
+          || args ~ /@anthropic-ai\/claude-code\//) {
+        printf "%s\t%s\n", pid, args
+      }
+    }'
+}
+
+# Succeeds when we can tell that $1 runs with CLAUDE_CONFIG_DIR set (an
+# isolated or otherwise separate config dir). Unreadable env -> fails, so
+# unknown sessions count as global: refusing is cheaper than a sign-out.
+process_has_own_config_dir() {
+  local pid="$1" envtext
+  case "$PLATFORM" in
+    linux)
+      envtext="$(tr '\0' '\n' < "${CLAUDESWITCH_PROC_DIR:-/proc}/$pid/environ" 2>/dev/null)" \
+        || return 1
+      grep -qE '^CLAUDE_CONFIG_DIR=.+' <<<"$envtext"
+      ;;
+    macos)
+      # BSD ps appends the environment to the command line with -E.
+      envtext="$(ps -E -ww -o command= -p "$pid" 2>/dev/null)" || return 1
+      grep -qE '(^|[[:space:]])CLAUDE_CONFIG_DIR=[^[:space:]]' <<<"$envtext"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# Print the PIDs of running Claude Code sessions that use the global
+# credential store.
+global_claude_pids() {
+  local pid _args
+  [ -n "${CLAUDE_SWITCH_FORCE:-}" ] && return 0
+  while IFS="$(printf '\t')" read -r pid _args; do
+    [ -n "$pid" ] || continue
+    process_has_own_config_dir "$pid" && continue
+    printf '%s\n' "$pid"
+  done < <(claude_processes)
+}
+
+# Refuse to swap the global login to $1 while global sessions are
+# running. Returns 0 when the swap is safe; otherwise explains on stderr
+# and returns 1.
+check_global_switch_safe() {
+  local want="$1" pids count
+  pids="$(global_claude_pids)"
+  [ -n "$pids" ] || return 0
+  count="$(printf '%s\n' "$pids" | wc -l | tr -d ' ')"
+  {
+    printf "error: %s Claude Code session(s) are running on the global login (pid %s).\n" \
+      "$count" "$(printf '%s' "$pids" | tr '\n' ' ' | sed 's/ $//')"
+    printf "Switching the global login to '%s' now would sign them out - Claude Code\n" "$want"
+    printf "checks the shared login on every token renewal.\n"
+    printf "To run both accounts at once, give '%s' its own config dir:\n" "$want"
+    printf "  %s isolate %s\n" "$PROG" "$want"
+    printf "Or quit those sessions first, or set CLAUDE_SWITCH_FORCE=1 to switch anyway.\n"
+  } >&2
+  return 1
+}
+
 ensure_active() {
   local want="$1" cur
   [ -f "$(profile_path "$want")" ] || {
@@ -758,8 +842,30 @@ ensure_active() {
   lock_acquire
   cur="$(active_profile_name)"
   [ "$cur" = "$want" ] && return 0
-  cmd_use "$want" >/dev/null
+  if ! check_global_switch_safe "$want"; then
+    return 1
+  fi
+  cmd_use --force "$want" >/dev/null
   info "switched to profile: $want"
+}
+
+# Interactive variant used by the shell wrapper: when a blob switch is
+# unsafe and we can ask, offer to isolate the incoming profile so it runs
+# alongside the live sessions. On success prints the new home on stdout.
+ensure_active_or_isolate() {
+  local want="$1" ans
+  if ensure_active "$want"; then
+    return 0
+  fi
+  [ -r /dev/tty ] || return 1
+  printf "Isolate '%s' now so both accounts can run at once? [Y/n] " "$want" >/dev/tty
+  IFS= read -r ans </dev/tty || return 1
+  case "$ans" in
+    ""|y|Y|yes|YES) ;;
+    *) return 1 ;;
+  esac
+  cmd_isolate "$want" >&2
+  profile_home "$(profile_path "$want")"
 }
 
 # Make $1 the effective profile for a `claude` run. Blob profiles are
@@ -779,7 +885,7 @@ apply_profile() {
     printf '%s\n' "$(profile_home "$path")"
     return 0
   fi
-  ensure_active "$want"
+  ensure_active_or_isolate "$want"
 }
 
 # --- prompt flow (used by `ensure` and `link` w/o arg) ---------------------
@@ -1021,7 +1127,9 @@ cmd_save() {
 }
 
 cmd_use() {
-  [ $# -eq 1 ] || die "usage: $PROG use <name>"
+  local force=""
+  if [ "${1:-}" = "--force" ] || [ "${1:-}" = "-f" ]; then force=1; shift; fi
+  [ $# -eq 1 ] || die "usage: $PROG use [--force] <name>"
   valid_name "$1"
   if [ -f "$(profile_path "$1")" ] \
     && [ "$(profile_mode "$(profile_path "$1")")" = "isolated" ]; then
@@ -1030,6 +1138,11 @@ Run 'claude' in a directory linked to it (with the shell wrapper installed),
 or load it into this shell with:  $PROG env $1"
   fi
   lock_acquire
+
+  if [ -z "$force" ] && [ -f "$(profile_path "$1")" ] \
+    && [ "$(active_profile_name)" != "$1" ]; then
+    check_global_switch_safe "$1" || exit 1
+  fi
 
   # Preserve any token Claude refreshed in the outgoing profile - otherwise
   # we'd overwrite the live (rotated) refresh token with the stale one we
@@ -1635,6 +1748,12 @@ cmd_add() {
     return 0
   fi
 
+  if [ -n "$(global_claude_pids)" ]; then
+    die "Claude Code is running on the global login - a /logout + /login here would sign it out.
+Add this account as an isolated profile instead:  $PROG add --isolated $name
+(or quit those sessions first, or set CLAUDE_SWITCH_FORCE=1)"
+  fi
+
   echo "I'll launch Claude Code now (wrapper bypassed)."
   echo "  1. /logout"
   echo "  2. /login as the NEW account"
@@ -1788,7 +1907,7 @@ cmd_doctor() {
 
   # saved profiles
   shopt -s nullglob
-  local f name pblob n_profiles=0
+  local f name pblob n_profiles=0 blob_names=""
   for f in "$PROFILE_DIR"/*.json; do
     n_profiles=$((n_profiles+1))
     name="$(basename "$f" .json)"
@@ -1811,6 +1930,7 @@ cmd_doctor() {
       _ok "isolated profile '$name' looks healthy"
       continue
     fi
+    blob_names="${blob_names:+$blob_names, }$name"
     pblob="$(profile_blob "$f")"
     if [ -z "$pblob" ] || [ "$pblob" = "null" ]; then
       _fail "profile '$name' has no credential blob (corrupt) - re-save it"
@@ -1829,6 +1949,16 @@ cmd_doctor() {
     fi
   done
   [ "$n_profiles" -eq 0 ] && _warn "no saved profiles yet - run '$PROG save <name>'"
+  case "$blob_names" in
+    *,*)
+      _warn "several profiles share the global login ($blob_names) - switching between them signs out running sessions; '$PROG isolate' all but one to run them at once"
+      ;;
+  esac
+  local running
+  running="$(global_claude_pids | tr '\n' ' ' | sed 's/ $//')"
+  if [ -n "$running" ]; then
+    _ok "Claude Code running on the global login (pid $running) - blob switches are blocked until it exits"
+  fi
 
   # mappings
   if [ -f "$MAP_FILE" ]; then
@@ -1942,7 +2072,8 @@ profile management:
   $PROG save <name>            snapshot the current login as <name>
   $PROG add  [--isolated] <name>
                                log in as a new account, then save it as <name>
-  $PROG use  <name>            make <name> the active login
+  $PROG use  [--force] <name>  make <name> the active login (refused while
+                               claude runs on the global login; --force overrides)
   $PROG isolate <name>         give <name> its own Claude config dir, so it can
                                run concurrently with other profiles
   $PROG env [--shell <s>] <name>
@@ -1974,6 +2105,9 @@ misc:
 the wrapper will prompt the first time you run \`claude\` in an
 unmanaged directory. set \$CLAUDE_SWITCH_BYPASS=1 to skip the wrapper.
 existing \`claude\` sessions must be restarted to pick up a switch.
+switching the global login while \`claude\` runs on it signs that session
+out, so it is refused (CLAUDE_SWITCH_FORCE=1 overrides); isolate profiles
+you want to run at the same time.
 EOF
 }
 

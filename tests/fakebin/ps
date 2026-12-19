@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Fake `ps` for tests: the host's real processes (including any running
+# Claude Code) must never leak into the suite. The process table is
+# $FAKE_PS_DIR/table ("pid args" per line); `ps -E ... -p <pid>` prints
+# $FAKE_PS_DIR/env.<pid> after the command, like BSD ps does.
+dir="${FAKE_PS_DIR:?FAKE_PS_DIR not set}"
+pid=""
+want_env=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -E) want_env=1 ;;
+    -p) shift; pid="$1" ;;
+  esac
+  shift
+done
+if [ -z "$pid" ]; then
+  [ -f "$dir/table" ] && cat "$dir/table"
+  exit 0
+fi
+line="$(grep -E "^ *$pid " "$dir/table" 2>/dev/null)" || exit 1
+args="${line#*"$pid" }"
+if [ -n "$want_env" ] && [ -f "$dir/env.$pid" ]; then
+  printf '%s %s\n' "$args" "$(tr '\n' ' ' < "$dir/env.$pid")"
+else
+  printf '%s\n' "$args"
+fi
